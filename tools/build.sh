@@ -54,8 +54,10 @@ WEATHER=(android/src/cn/local/micompanion/*.java android/hook-common/cn/local/mi
 HEALTH=(android/src/cn/local/micompanion/*.java android/hook-common/cn/local/micompanion/hook/*.java android/module-health/cn/local/micompanion/health/*.java)
 
 build mi-companion android/AndroidManifest.xml android/res android/assets "${APP[@]}"
-if [[ "${1:-}" != "--app-only" ]]; then
+if [[ "${1:-}" != "--app-only" && "${1:-}" != "--app-and-health" ]]; then
   build mi-companion-weather android/module-weather/AndroidManifest.xml android/module-weather/res android/module-weather/assets "${WEATHER[@]}"
+fi
+if [[ "${1:-}" != "--app-only" ]]; then
   build mi-companion-health android/module-health/AndroidManifest.xml android/module-health/res android/module-health/assets "${HEALTH[@]}"
 fi
 

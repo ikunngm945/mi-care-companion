@@ -75,7 +75,7 @@ public final class MainActivity extends Activity {
     private TextView linkReport, syncReport, monitorReport, apiReport, taskReport, mcpReport;
     private SettingsDisclosure diagnosticsDetails;
     private String linkToken = "";
-    private boolean tokenVisible, tokenExpiryShown, updatingSettings, busy;
+    private boolean tokenVisible, updatingSettings, busy;
     private TextView homeDate, healthSource, homeSync, deviceSync, deviceFeedback, syncFeedback, batteryValue, storageValue;
     private final TextView[] metricValues = new TextView[4];
     private ProgressBar batteryProgress, storageProgress;
@@ -744,10 +744,10 @@ public final class MainActivity extends Activity {
     private void syncDevice() {
         runDeviceWork(syncFeedback, "正在同步手环健康数据…", () -> {
             JSONObject sync = MonitorService.syncBand(this);
-            boolean fallback = sync.optBoolean("fallback", false);
-            String result = fallback ? sync.optString("text", "已切换运动健康同步") : "手环直连完成\n" + BandData.describe(sync);
+            boolean failed = "error".equals(sync.optString("status"));
+            String result = failed ? sync.optString("text", "手环直连失败") : "手环直连完成\n" + BandData.describe(sync);
             return () -> {
-                if (!fallback) latestDirectSync = Math.max(latestDirectSync, sync.optLong("synced_at", 0));
+                if (!failed) latestDirectSync = Math.max(latestDirectSync, sync.optLong("synced_at", 0));
                 syncFeedback.setText(result);
                 updateSyncStatus();
                 if (activePage == HOME) refreshHealth();
@@ -1142,11 +1142,12 @@ public final class MainActivity extends Activity {
 
     private void updateSyncStatus() {
         SharedPreferences prefs = getSharedPreferences("monitor", 0);
-        boolean fallback = prefs.getBoolean("band_health_fallback", false);
+        boolean fallback = prefs.getBoolean(BandSyncFallback.COPY_REQUESTED_PREF, false);
         boolean failed = !prefs.getString("band_auto_error", "").isEmpty();
-        String message = fallback ? "最近一次已切换到运动健康同步"
-                : failed ? "最近一次直连失败，可在设备页重试" : "等待首次手环同步";
-        long successful = Math.max(latestDirectSync, !failed && !fallback ? prefs.getLong("band_auto_at", 0) : 0);
+        String message = failed ? "最近一次直连失败，可在设备页重试" : "等待首次手环同步";
+        if (failed && fallback) message += "\n" + BandSyncFallback.COPY_REQUESTED;
+        long successful = Math.max(latestDirectSync, prefs.getLong("band_direct_at",
+                !failed && !fallback ? prefs.getLong("band_auto_at", 0) : 0));
         if (successful > 0) {
             String last = "上次直连成功 · " + clockTime(successful);
             message = failed || fallback ? message + "\n" + last : last;
@@ -1181,21 +1182,17 @@ public final class MainActivity extends Activity {
         setSettingsText(overviewCopy, "健康副本\n" + (receiving ? "传输中" : copyAt > 0 ? "已有副本" : "尚未同步"));
 
         String bandError = prefs.getString("band_auto_error", "");
-        boolean tokenExpired = prefs.getBoolean("band_token_expired", false);
-        long bandAt = prefs.getLong("band_auto_at", 0);
+        long bandAt = prefs.getLong("band_direct_at", prefs.getLong("band_auto_at", 0));
         String band;
-        if (tokenExpired) band = "token 已过期（蓝牙已开启，但请求手环失败）";
-        else if (!bandError.isEmpty()) band = "失败（" + bandError + "）";
-        else if (bandAt > 0) {
+        if (!bandError.isEmpty()) {
+            band = "直连失败（" + bandError + "）";
+            if (prefs.getBoolean(BandSyncFallback.COPY_REQUESTED_PREF, false)) band += "\n" + BandSyncFallback.COPY_REQUESTED;
+        } else if (bandAt > 0) {
             long mins = Math.max(0, System.currentTimeMillis() - bandAt) / 60000;
-            band = (mins == 0 ? "刚刚同步" : "上次成功 " + mins + " 分钟前")
-                    + ("health".equals(prefs.getString("band_auto_source", "")) ? " · 运动健康回退" : "");
+            band = mins == 0 ? "刚刚直连同步" : "上次直连成功 " + mins + " 分钟前";
         } else band = "等待首次 10 分钟同步";
         setSettingsText(bandStatus, "手环自动同步：" + band);
         updateSyncStatus();
-        if (tokenExpired && !tokenExpiryShown)
-            android.widget.Toast.makeText(this, "token 已过期", android.widget.Toast.LENGTH_LONG).show();
-        tokenExpiryShown = tokenExpired;
 
         setSettingsText(serviceState, running ? "后台服务运行中" : "后台服务未运行");
         setSettingsText(serviceAction, running ? "停止后台服务" : "启动后台服务");

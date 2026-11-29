@@ -7,6 +7,7 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -24,7 +25,12 @@ final class HealthQuery {
     private static final int MAX_POINTS = 12000;
     private static final int MAX_SESSIONS = 64;
     private static final int MAX_SEGMENTS = 512;
+    private static final long MAX_NEAR_DUPLICATE_SPAN = 48 * 3600L;
+    // At 90% overlap, wake times can differ by at most one tenth of the longer span.
+    private static final long SLEEP_DAY_PADDING = MAX_NEAR_DUPLICATE_SPAN / 10;
     private static final int MAX_WORKOUTS = 100;
+    private static final int MAX_DAILY_SPORT_ROWS = 2048;
+    private static final int MAX_DAILY_SPORT_VALUE_BYTES = 4096;
     private static final int MAX_EXERCISE_DAYS = 31;
     private static final String[] SLEEP_KEYS = {"items", "sleepSegments"};
 
@@ -33,12 +39,21 @@ final class HealthQuery {
     }
 
     static JSONObject query(HealthSource.Reader db, JSONObject request, long now, TimeZone zone, File fitnessRoot) throws Exception {
+        return query(db, request, now, zone, fitnessRoot, day -> syncedActivity(db, day));
+    }
+
+    interface DailyTotals { JSONObject forDate(LocalDate day) throws Exception; }
+
+    static final String DAILY_ACTIVITY_TABLE = "micompanion_daily_activity";
+
+    static JSONObject query(HealthSource.Reader db, JSONObject request, long now, TimeZone zone, File fitnessRoot,
+                            DailyTotals totals) throws Exception {
         if (db == null) throw new IllegalArgumentException("健康数据库不可用");
         String action = request.optString("action", "");
-        if ("daily_summary".equals(action)) return dailySummary(db, request, now, zone);
+        if ("daily_summary".equals(action)) return dailySummary(db, request, now, zone, totals);
         if (action.startsWith("exercise_")) return exercise(db, action, request, now, zone, fitnessRoot);
         if (action.endsWith("_summary") && (has(request, "start_date") || has(request, "end_date")))
-            return rangeSummary(db, action, request, now, zone);
+            return rangeSummary(db, action, request, now, zone, totals);
         LocalDate day = date(request.optString("date", ""), now, zone);
         String date = day.toString();
         ZoneId zid = zone.toZoneId();
@@ -53,72 +68,95 @@ final class HealthQuery {
         return vitals(db, action, metric, date, start, end, zone);
     }
 
-    private static JSONObject dailySummary(HealthSource.Reader db, JSONObject request, long now, TimeZone zone) throws Exception {
+    private static JSONObject dailySummary(HealthSource.Reader db, JSONObject request, long now, TimeZone zone,
+                                           DailyTotals totals) throws Exception {
         boolean range = has(request, "start_date") || has(request, "end_date");
         if ((range && has(request, "date")) || (range && (!has(request, "start_date") || !has(request, "end_date")))
                 || has(request, "start_time") || has(request, "end_time"))
             throw new IllegalArgumentException("daily_summary 仅支持date或完整start_date/end_date，不支持时间段");
-        if (range) return rangeSummary(db, "daily_summary", request, now, zone);
+        if (range) return rangeSummary(db, "daily_summary", request, now, zone, totals);
         LocalDate day = date(request.optString("date", ""), now, zone);
         long start = day.atStartOfDay(zone.toZoneId()).toEpochSecond();
         long end = day.plusDays(1).atStartOfDay(zone.toZoneId()).toEpochSecond();
         long observedEnd = Math.min(end, now / 1000L + 1);
-        Metric heartMetric = Metric.of("heart_rate_summary");
-        List<long[]> heart = points(db, heartMetric.table, heartMetric.keys, heartMetric.field, start, observedEnd, heartMetric.min, heartMetric.max);
         JSONObject out = new JSONObject().put("action", "daily_summary").put("date", day.toString()).put("timezone", zone.getID());
+        JSONObject activity = dailyActivity(db, totals, day, start, observedEnd, now / 1000L, zone);
         JSONObject sleep = start >= now / 1000L ? missing("sleep_summary", day.toString(), zone, "查询日期还没有开始")
                 : sleep(db, "sleep_summary", day.toString(), start, end, false, zone);
-        out.put("sleep", sleep);
-        boolean any = "ok".equals(sleep.optString("status"));
+        out.put("activity", activity).put("sleep", sleep);
+        boolean any = "ok".equals(sleep.optString("status")) || "ok".equals(activity.optString("status"));
         for (String name : new String[]{"heart_rate", "stress", "spo2"}) {
             Metric metric = Metric.of(name + "_summary");
-            List<long[]> values = "heart_rate".equals(name) ? heart : points(db, metric.table, metric.keys, metric.field, start, observedEnd, metric.min, metric.max);
-            JSONObject summary = summarize(values, zone);
+            List<long[]> values = points(db, metric.table, metric.keys, metric.field, start, observedEnd, metric.min, metric.max);
             JSONObject item = new JSONObject().put("status", values.isEmpty() ? "missing" : "ok")
-                    .put("unit", metric.unit).put("summary", summary);
-            sampling(item, values, heart, day, now, zone);
+                    .put("unit", metric.unit).put("summary", summarize(values, zone));
             out.put(name, item); any |= !values.isEmpty();
         }
         return out.put("status", any ? "ok" : "missing");
     }
 
-    private static void sampling(JSONObject item, List<long[]> values, List<long[]> heart, LocalDate day, long now, TimeZone zone) throws Exception {
-        List<long[]> hours = new ArrayList<>();
-        List<Integer> positive = new ArrayList<>();
-        ZonedDateTime until = day.plusDays(1).atStartOfDay(zone.toZoneId());
-        for (ZonedDateTime hour = day.atStartOfDay(zone.toZoneId()); hour.isBefore(until); hour = hour.plusHours(1)) {
-            ZonedDateTime next = hour.plusHours(1);
-            if (next.isAfter(until) || next.toInstant().toEpochMilli() > now) break;
-            long start = hour.toEpochSecond(), end = next.toEpochSecond();
-            int count = count(values, start, end), heartCount = count(heart, start, end);
-            hours.add(new long[]{start, end, count, heartCount});
-            if (count > 0) positive.add(count);
-        }
-        JSONArray low = new JSONArray();
-        item.put("low_sampling_periods", low).put("comparison_hours", hours.size()).put("typical_hourly_count", JSONObject.NULL);
-        if (values.isEmpty()) { item.put("sampling_note", "当天没有可用数据，无法比较小时采样量，不推断原因"); return; }
-        if (positive.size() < 2) { item.put("sampling_note", "有有效点的完整小时不足2个，无法比较；当前未完成小时和未来小时不参与比较"); return; }
-        java.util.Collections.sort(positive);
-        int n = positive.size();
-        double typical = n % 2 == 1 ? positive.get(n/2) : (positive.get(n/2-1) + positive.get(n/2)) / 2.0;
-        item.put("typical_hourly_count", typical).put("sampling_note", "以当天至少2个有有效点的完整小时点数中位数为基准，少于一半标为相对数据较少；不等于无数据。当前未完成小时和未来小时不参与比较；原因仅为可能，不能据此确定佩戴或设备状态");
-        for (long[] h : hours) if (h[2] < typical / 2) {
-            String hint = h[3] > 0 ? "该时段有心率记录，可能处于省电模式中或手部动作较大，也可能与测量设置、传感器状态或同步延迟等有关，不能确定原因"
-                    : "该时段没有有效心率记录，可能未佩戴或佩戴不紧，也可能与设备电量、测量设置、传感器状态或同步延迟等有关，不能确定原因";
-            JSONObject previous = low.length() == 0 ? null : low.getJSONObject(low.length()-1);
-            if (previous != null && previous.getString("end").equals(iso(h[0], zone))
-                    && (previous.getLong("heart_rate_count") > 0) == (h[3] > 0)) {
-                previous.put("end", iso(h[1], zone)).put("count", previous.getLong("count") + h[2])
-                        .put("heart_rate_count", previous.getLong("heart_rate_count") + h[3]);
-            } else low.put(new JSONObject().put("start", iso(h[0], zone)).put("end", iso(h[1], zone))
-                    .put("count", h[2]).put("heart_rate_count", h[3]).put("hint", hint));
-        }
+    private static JSONObject syncedActivity(HealthSource.Reader db, LocalDate day) throws Exception {
+        // Older module copies have no table. The caller contains that failure to the daily totals.
+        JSONArray rows = db.query("SELECT value,0 FROM " + DAILY_ACTIVITY_TABLE + " WHERE date=?",
+                new String[]{day.toString()});
+        return rows.length() == 1 ? HealthSource.value(rows.getJSONObject(0)) : null;
     }
 
-    private static int count(List<long[]> values, long start, long end) {
-        int n = 0;
-        for (long[] p : values) if (p[0] >= start && p[0] < end) n++;
-        return n;
+    private static JSONObject dailyActivity(HealthSource.Reader db, DailyTotals source, LocalDate day,
+                                            long start, long observedEnd, long nowSeconds, TimeZone zone) throws Exception {
+        JSONObject totals = null;
+        Integer count = null;
+        if (start < observedEnd) {
+            try { totals = source.forDate(day); } catch (Exception ignored) { /* optional source */ }
+            count = activityCount(db, day, start, observedEnd, nowSeconds, zone);
+        }
+        JSONObject out = new JSONObject()
+                .put("activity_count", count == null ? JSONObject.NULL : count)
+                .put("activity_kcal", dailyValue(totals, "activity_kcal", 1000000))
+                .put("steps", dailyValue(totals, "steps", 1000000))
+                .put("moderate_vigorous_minutes", dailyValue(totals, "moderate_vigorous_minutes", 2880));
+        boolean available = HealthProjection.hasMeasurement(out);
+        return out.put("status", available ? "ok" : "missing");
+    }
+
+    private static Object dailyValue(JSONObject row, String key, double max) {
+        Object value = row == null ? null : row.opt(key);
+        if (!(value instanceof Number)) return JSONObject.NULL;
+        double n = ((Number) value).doubleValue();
+        return Double.isFinite(n) && n >= 0 && n <= max ? value : JSONObject.NULL;
+    }
+
+    private static Integer activityCount(HealthSource.Reader db, LocalDate day, long start, long observedEnd,
+                                         long nowSeconds, TimeZone zone) {
+        try {
+            // Bound the buffered Reader's footprint: at most 2049 rows of 4096 payload bytes.
+            // Empty is a sentinel for oversize (or unusable empty source), never a confirmed count.
+            JSONArray rows = db.query("SELECT CASE WHEN length(CAST(value AS BLOB))<=" + MAX_DAILY_SPORT_VALUE_BYTES
+                            + " THEN value ELSE '' END,time FROM sport_report WHERE isDeleted=0"
+                            + WorkoutWindow.FILTER + " LIMIT " + (MAX_DAILY_SPORT_ROWS + 1),
+                    new WorkoutWindow(day, day, zone.toZoneId()).args());
+            if (rows == null || rows.length() > MAX_DAILY_SPORT_ROWS) return null;
+            HashSet<String> seen = new HashSet<>();
+            boolean malformed = false;
+            for (int i = 0; i < rows.length(); i++) {
+                try {
+                    JSONObject row = rows.getJSONObject(i);
+                    if (row.getString("value").isEmpty()) return null;
+                    JSONObject raw = HealthSource.value(row);
+                    long a = number(raw, "start_time");
+                    if (a <= 0) { malformed = true; continue; }
+                    if (a < start || a >= observedEnd) continue;
+                    long b = number(raw, "end_time"), type = number(raw, "sport_type");
+                    Object rawType = raw.opt("sport_type");
+                    if (b <= a || b - a > 7 * 86400L || type < 0 || !(rawType instanceof Number)
+                            || ((Number) rawType).doubleValue() != type) { malformed = true; continue; }
+                    if (b <= nowSeconds) seen.add(a + ":" + b + ":" + type);
+                } catch (Exception ignored) { malformed = true; }
+            }
+            return seen.isEmpty() && malformed ? null : seen.size();
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private static JSONObject summarize(List<long[]> values, TimeZone zone) throws Exception {
@@ -164,7 +202,8 @@ final class HealthQuery {
         }
     }
 
-    private static JSONObject rangeSummary(HealthSource.Reader db, String action, JSONObject request, long now, TimeZone zone) throws Exception {
+    private static JSONObject rangeSummary(HealthSource.Reader db, String action, JSONObject request, long now, TimeZone zone,
+                                           DailyTotals totals) throws Exception {
         LocalDate from = date(request.optString("start_date", ""), now, zone);
         LocalDate to = date(request.optString("end_date", ""), now, zone);
         if (to.isBefore(from)) throw new IllegalArgumentException("end_date 不能早于 start_date");
@@ -176,7 +215,7 @@ final class HealthQuery {
             dayRequest.remove("start_date");
             dayRequest.remove("end_date");
             dayRequest.put("date", day.toString());
-            JSONObject result = query(db, dayRequest, now, zone, null);
+            JSONObject result = query(db, dayRequest, now, zone, null, totals);
             days.put(result);
             any |= "ok".equals(result.optString("status"));
         }
@@ -223,24 +262,78 @@ final class HealthQuery {
                     .put("start_date", from.toString()).put("end_date", to.toString())
                     .put("timezone", zone.getID()).put("reason", "查询日期还没有开始");
         }
-        JSONArray rows = db.query("SELECT value,time,0 AS updateTime,time,sid,key FROM sport_report "
-                + "WHERE isDeleted=0 AND time>=? AND time<? ORDER BY time ASC LIMIT " + (MAX_WORKOUTS + 1),
-                new String[]{Long.toString(start), Long.toString(end)});
-        if (rows == null || rows.length() > MAX_WORKOUTS) throw new IllegalArgumentException("运动记录过多");
-        TreeMap<Long, JSONObject> unique = new TreeMap<>();
+        List<JSONObject> unique = new ArrayList<>();
         HashSet<String> seen = new HashSet<>();
-        for (int i = 0; i < rows.length(); i++) {
-            try {
-                JSONObject item = workout(rows.getJSONObject(i), zone);
-                if (item == null || !seen.add(item.getString("id"))) continue;
-                unique.put(item.getLong("start_epoch_seconds"), item);
-            } catch (Exception ignored) { }
-        }
+        boolean[] unreadable = {false};
+        scanWorkouts(db, new WorkoutWindow(from, to, zid), row -> {
+            if (row.isNull("value") || row.optString("value").isEmpty()) {
+                unreadable[0] = true;
+                return true;
+            }
+            JSONObject item = workoutOrNull(row, zone);
+            if (item == null) return true;
+            long actualStart = item.getLong("start_epoch_seconds");
+            if (actualStart < start || actualStart >= end) return true;
+            LocalDate actualDay = Instant.ofEpochSecond(actualStart).atZone(zid).toLocalDate();
+            if (!new WorkoutWindow(actualDay, actualDay, zid).includes(row)) return true;
+            if (seen.add(item.getString("id"))) {
+                if (unique.size() >= MAX_WORKOUTS) throw new IllegalArgumentException("运动记录过多");
+                unique.add(item);
+            }
+            return true;
+        });
+        unique.sort(Comparator.comparingLong((JSONObject item) -> item.optLong("start_epoch_seconds"))
+                .thenComparingLong(item -> item.optLong("end_epoch_seconds")).thenComparing(item -> item.optString("id")));
         JSONArray records = new JSONArray();
-        for (JSONObject item : unique.values()) records.put(item);
-        return new JSONObject().put("status", "ok").put("action", action)
+        for (JSONObject item : unique) records.put(item);
+        JSONObject result = new JSONObject().put("status", "ok").put("action", action)
                 .put("start_date", from.toString()).put("end_date", to.toString())
                 .put("timezone", zone.getID()).put("count", records.length()).put("records", records);
+        if (unreadable[0]) result.put("partial", true).put("reason", "部分运动候选记录为空或超过读取上限");
+        return result;
+    }
+
+    private static final class WorkoutWindow {
+        static final String FILTER = " AND ((time>=? AND time<?) OR (timeIn0Tz>=? AND timeIn0Tz<?))";
+        final long timeStart, timeEnd, labelStart, labelEnd;
+
+        WorkoutWindow(LocalDate from, LocalDate to, ZoneId zone) {
+            // A native date label and the current zone can differ by two civil dates.
+            LocalDate lower = from.minusDays(2), upper = to.plusDays(3);
+            timeStart = lower.atStartOfDay(zone).toEpochSecond(); timeEnd = upper.atStartOfDay(zone).toEpochSecond();
+            labelStart = lower.toEpochDay() * 86400L; labelEnd = upper.toEpochDay() * 86400L;
+        }
+
+        String[] args() {
+            return new String[]{Long.toString(timeStart), Long.toString(timeEnd), Long.toString(labelStart), Long.toString(labelEnd)};
+        }
+
+        boolean includes(JSONObject row) {
+            long time = row.optLong("time");
+            // For this projection, the fourth Reader column carries the native date label.
+            long label = row.optLong("endTime");
+            return (time >= timeStart && time < timeEnd) || (label >= labelStart && label < labelEnd);
+        }
+    }
+
+    private static void scanWorkouts(HealthSource.Reader db, WorkoutWindow window, HealthSource.RowVisitor visit) throws Exception {
+        // Stream the full reports under the existing per-record size cap instead of buffering a month of payloads.
+        int[] count = {0};
+        // Bound bytes before CursorWindow transfer, with room for multibyte text. Reader separately bounds
+        // decoded UTF-16 units. An unreadable sentinel is not evidence of an empty result.
+        int transferBytes = HealthSource.MAX_INPUT * 3 / 2;
+        db.scan("SELECT CASE WHEN length(CAST(value AS BLOB))<=" + transferBytes
+                        + " THEN value ELSE '' END,time,0 AS updateTime,timeIn0Tz,sid,key FROM sport_report WHERE isDeleted=0"
+                        + WorkoutWindow.FILTER + " ORDER BY time ASC,sid ASC,key ASC LIMIT " + (MAX_DAILY_SPORT_ROWS + 1),
+                window.args(), row -> {
+                    if (++count[0] > MAX_DAILY_SPORT_ROWS) throw new IllegalArgumentException("运动记录过多，请缩小查询日期范围");
+                    return visit.next(row);
+                });
+    }
+
+    private static JSONObject workoutOrNull(JSONObject row, TimeZone zone) {
+        try { return workout(row, zone); }
+        catch (Exception invalid) { return null; }
     }
 
     private static JSONObject exerciseDetail(HealthSource.Reader db, JSONObject request, long now, TimeZone zone, File fitnessRoot) throws Exception {
@@ -257,31 +350,34 @@ final class HealthQuery {
             throw new IllegalArgumentException("id 必须是 开始时间:结束时间:运动类型");
         }
         if (start <= 0 || end <= start) throw new IllegalArgumentException("id 的时间范围无效");
-        JSONArray rows = db.query("SELECT value,time,0 AS updateTime,time,sid,key FROM sport_report "
-                + "WHERE isDeleted=0 AND time=? ORDER BY time ASC LIMIT 21", new String[]{Long.toString(start)});
-        JSONObject record = null;
-        String sid = null;
-        int protoType = 0;
-        for (int i = 0; rows != null && i < rows.length(); i++) {
-            try {
-                JSONObject row = rows.getJSONObject(i);
-                JSONObject item = workout(row, zone);
-                if (item != null && id.equals(item.getString("id")) && item.getLong("end_epoch_seconds") == end) {
-                    record = item;
-                    sid = row.optString("sid", "");
-                    protoType = new JSONObject(row.getString("value")).optInt("proto_type", 0);
-                    break;
-                }
-            } catch (Exception ignored) { }
-        }
+        LocalDate day;
+        try { day = Instant.ofEpochSecond(start).atZone(zone.toZoneId()).toLocalDate(); }
+        catch (java.time.DateTimeException invalid) { throw new IllegalArgumentException("id 的时间范围无效"); }
+        JSONObject[] match = new JSONObject[2];
+        boolean[] unreadable = {false};
+        scanWorkouts(db, new WorkoutWindow(day, day, zone.toZoneId()), row -> {
+            if (row.isNull("value") || row.optString("value").isEmpty()) {
+                unreadable[0] = true;
+                return true;
+            }
+            JSONObject item = workoutOrNull(row, zone);
+            if (item == null || !id.equals(item.optString("id"))) return true;
+            match[0] = item;
+            match[1] = row;
+            return false;
+        });
+        JSONObject record = match[0];
         if (record == null) {
-            return new JSONObject().put("status", "missing").put("action", "exercise_detail")
-                    .put("id", id).put("timezone", zone.getID()).put("reason", "没有找到这条运动记录");
+            return new JSONObject().put("status", unreadable[0] ? "error" : "missing").put("action", "exercise_detail")
+                    .put("id", id).put("timezone", zone.getID()).put("reason", unreadable[0]
+                            ? "部分候选记录为空或超过读取上限，无法确认这条运动记录是否存在" : "没有找到这条运动记录");
         }
         JSONObject out = new JSONObject(record.toString());
         out.put("status", "ok").put("action", "exercise_detail").put("timezone", zone.getID());
         JSONObject detail;
         try {
+            String sid = match[1].optString("sid", "");
+            int protoType = new JSONObject(match[1].getString("value")).optInt("proto_type", 0);
             detail = WorkoutDetail.read(fitnessRoot, sid, start, protoType > 0 ? protoType : 22);
         } catch (Exception e) {
             detail = new JSONObject().put("status", "error").put("reason", "运动详情解析失败");
@@ -366,40 +462,47 @@ final class HealthQuery {
         boolean detail = "sleep_detail".equals(action);
         long dayStart = LocalDate.parse(date).atStartOfDay(zone.toZoneId()).toEpochSecond();
         long dayEnd = LocalDate.parse(date).plusDays(1).atStartOfDay(zone.toZoneId()).toEpochSecond();
+        long candidateStart = dayStart - SLEEP_DAY_PADDING, candidateEnd = dayEnd + SLEEP_DAY_PADDING;
+        // The two adjacent partial days must not use up the queried day's own row budget.
+        int candidateLimit = 3 * MAX_SESSIONS;
         JSONArray rows = db.query("SELECT value,time,0 AS updateTime,endTime,sid,key FROM sleep_segment "
-                + "WHERE isDeleted=0 AND key='sleep' AND endTime>? AND endTime<=? ORDER BY endTime ASC LIMIT " + (MAX_SESSIONS + 1),
-                new String[]{Long.toString(dayStart), Long.toString(dayEnd + 60)});
-        if (rows == null || rows.length() > MAX_SESSIONS) throw new IllegalArgumentException("睡眠记录过多");
-        List<JSONObject> candidates = new ArrayList<>();
-        long sampleStart = start;
+                + "WHERE isDeleted=0 AND key='sleep' AND endTime>=? AND endTime<=? ORDER BY endTime ASC LIMIT " + (candidateLimit + 1),
+                new String[]{Long.toString(candidateStart), Long.toString(candidateEnd + 60)});
+        if (rows == null || rows.length() > candidateLimit) throw new IllegalArgumentException("睡眠记录过多");
+        List<SleepCandidate> candidates = new ArrayList<>();
+        int dayCandidates = 0;
         for (int i = 0; i < rows.length(); i++) {
             try {
-                JSONObject raw = new JSONObject(rows.getJSONObject(i).getString("value"));
+                JSONObject row = rows.getJSONObject(i), raw = HealthSource.value(row);
                 long bed = number(raw, "bedtime"), wake = number(raw, "wake_up_time");
-                if (bed <= 0 || wake <= bed || wake < dayStart || wake >= dayEnd) continue;
-                if (timeWindow && (wake <= start || bed >= end)) continue;
-                candidates.add(raw);
-                if (!timeWindow) sampleStart = Math.min(sampleStart, bed);
+                if (bed <= 0 || wake <= bed || wake < candidateStart || wake >= candidateEnd) continue;
+                if (wake >= dayStart && wake < dayEnd) dayCandidates++;
+                JSONArray items = sleepItems(raw);
+                if (items != null && items.length() > MAX_SEGMENTS) continue;
+                candidates.add(new SleepCandidate(row, raw, items, bed, wake));
             } catch (Exception ignored) { }
         }
+        if (dayCandidates > MAX_SESSIONS) throw new IllegalArgumentException("睡眠记录过多");
+        List<SleepCandidate> selected = selectSleep(candidates);
+        // Select before attributing by wake date or cropping, so neither can resurrect a discarded variant.
+        selected.removeIf(sleep -> sleep.wake < dayStart || sleep.wake >= dayEnd
+                || (timeWindow && (sleep.wake <= start || sleep.bed >= end)));
+        if (selected.isEmpty()) return missing(action, date, zone, "当天没有可用的睡眠记录");
+        long sampleStart = start;
+        if (!timeWindow) for (SleepCandidate sleep : selected) sampleStart = Math.min(sampleStart, sleep.bed);
         List<long[]> heart = points(db, "hr_record", "key IN ('heart_rate','single_heart_rate')", "bpm", sampleStart, end, 1, 300);
         List<long[]> oxygen = points(db, "spo2_record", "key IN ('spo2','single_spo2')", "spo2", sampleStart, end, 1, 100);
-        TreeMap<Long, JSONObject> sessions = new TreeMap<>();
-        HashSet<String> seen = new HashSet<>();
-        for (JSONObject raw : candidates) {
+        List<JSONObject> sessions = new ArrayList<>();
+        for (SleepCandidate sleep : selected) {
             try {
-                long bed = number(raw, "bedtime"), wake = number(raw, "wake_up_time");
-                String signature = bed + ":" + wake + ":" + String.valueOf(raw.opt("items")) + ":" + String.valueOf(raw.opt("sleepSegments"));
-                if (!seen.add(signature)) continue;
-                JSONObject session = session(raw, bed, wake, timeWindow ? start : Math.min(start, bed), end, detail, heart, oxygen, zone);
-                sessions.put(wake + (sessions.containsKey(wake) ? 1 : 0), session);
+                sessions.add(session(sleep, timeWindow ? start : Math.min(start, sleep.bed), end, detail, heart, oxygen, zone));
             } catch (Exception ignored) { }
         }
         if (sessions.isEmpty()) return missing(action, date, zone, "当天没有可用的睡眠记录");
         JSONArray out = new JSONArray();
         long total = 0, deep = 0, light = 0, rem = 0, awake = 0;
         boolean durationKnown = true, allStagesAvailable = true;
-        for (JSONObject session : sessions.values()) {
+        for (JSONObject session : sessions) {
             out.put(session);
             JSONObject s = session.getJSONObject("summary");
             durationKnown &= !s.isNull("total_minutes");
@@ -415,7 +518,7 @@ final class HealthQuery {
                         .put("stages_available", allStagesAvailable));
         if (detail) {
             JSONArray all = new JSONArray();
-            for (JSONObject session : sessions.values()) {
+            for (JSONObject session : sessions) {
                 JSONArray segments = session.optJSONArray("segments");
                 for (int i = 0; segments != null && i < segments.length(); i++) all.put(segments.getJSONObject(i));
             }
@@ -424,15 +527,108 @@ final class HealthQuery {
         return result;
     }
 
-    private static JSONObject session(JSONObject raw, long bed, long wake, long windowStart, long windowEnd,
+    private static List<SleepCandidate> selectSleep(List<SleepCandidate> candidates) {
+        Comparator<SleepCandidate> chronological = Comparator.comparingLong((SleepCandidate s) -> s.wake)
+                .thenComparingLong(s -> s.bed).thenComparing(s -> s.source).thenComparingLong(s -> s.rowTime);
+        candidates.sort(Comparator.comparing((SleepCandidate s) -> s.quality).reversed().thenComparing(chronological));
+        // Even a row folded into an exact duplicate still establishes its source.
+        HashSet<String> coarseVariants = new HashSet<>();
+        for (SleepCandidate candidate : candidates) {
+            if (candidates.stream().anyMatch(candidate::isCoarseVariantOf)) coarseVariants.add(candidate.intervalKey());
+        }
+        HashSet<String> represented = new HashSet<>();
+        List<SleepCandidate> selected = new ArrayList<>();
+        for (SleepCandidate candidate : candidates) {
+            String interval = candidate.intervalKey();
+            if (candidate.quality != SleepQuality.DETAILED && coarseVariants.contains(interval)) continue;
+            if (represented.add(interval)) selected.add(candidate);
+        }
+        selected.sort(chronological);
+        return selected;
+    }
+
+    private static boolean coversNinetyPercent(long covered, long span) {
+        return covered >= span - span / 10;
+    }
+
+    private static JSONArray sleepItems(JSONObject raw) {
+        for (String key : SLEEP_KEYS) {
+            JSONArray items = raw.optJSONArray(key);
+            if (items != null) return items;
+        }
+        return null;
+    }
+
+    private enum SleepQuality { MISSING, DURATION, AGGREGATE, PARTIAL, BASIC, DETAILED }
+
+    private static final class SleepCandidate {
+        final JSONObject raw;
+        final JSONArray items;
+        final String source;
+        final long bed, wake, rowTime;
+        final SleepQuality quality;
+
+        SleepCandidate(JSONObject row, JSONObject raw, JSONArray items, long bed, long wake) {
+            this.raw = raw;
+            this.items = items;
+            this.bed = bed;
+            this.wake = wake;
+            source = row.isNull("sid") ? "" : row.optString("sid").trim();
+            rowTime = row.optLong("time");
+            quality = quality();
+        }
+
+        String intervalKey() { return bed + ":" + wake; }
+
+        boolean isCoarseVariantOf(SleepCandidate detailed) {
+            if (quality == SleepQuality.DETAILED || detailed.quality != SleepQuality.DETAILED
+                    || source.isEmpty() || detailed.source.isEmpty() || source.equals(detailed.source)) return false;
+            // Compare against the longer interval, so a short nap nested in a night is not a duplicate.
+            long longer = Math.max(wake - bed, detailed.wake - detailed.bed);
+            long overlap = Math.min(wake, detailed.wake) - Math.max(bed, detailed.bed);
+            return longer <= MAX_NEAR_DUPLICATE_SPAN && coversNinetyPercent(overlap, longer);
+        }
+
+        private SleepQuality quality() {
+            long span = wake - bed, duration = number(raw, "duration");
+            long maxMinutes = (span + 59) / 60;
+            long previousEnd = bed, stagedSeconds = 0;
+            boolean ordered = true, sleeping = false, hasRemOrAwake = false;
+            for (int i = 0; items != null && i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) { ordered = false; continue; }
+                long start = number(item, "start_time"), end = number(item, "end_time");
+                if (start < bed || end <= start || end > wake) { ordered = false; continue; }
+                if (start < previousEnd) ordered = false;
+                previousEnd = end;
+                String phase = stage(number(item, "state"));
+                if ("unknown".equals(phase)) continue;
+                stagedSeconds += end - start;
+                sleeping |= !"awake".equals(phase);
+                hasRemOrAwake |= "rem".equals(phase) || "awake".equals(phase);
+            }
+            if (sleeping) {
+                // Partial stages can break an exact tie, but are not proof of a near duplicate.
+                if (!ordered || !coversNinetyPercent(stagedSeconds, span)) return SleepQuality.PARTIAL;
+                return hasRemOrAwake ? SleepQuality.DETAILED : SleepQuality.BASIC;
+            }
+            long deep = raw.optLong("sleep_deep_duration", 0), light = raw.optLong("sleep_light_duration", 0),
+                    rem = raw.optLong("sleep_rem_duration", 0);
+            if (deep >= 0 && light >= 0 && rem >= 0 && deep <= maxMinutes && light <= maxMinutes && rem <= maxMinutes
+                    && deep + light + rem > 0 && deep + light + rem <= maxMinutes) return SleepQuality.AGGREGATE;
+            return duration > 0 && duration <= maxMinutes ? SleepQuality.DURATION : SleepQuality.MISSING;
+        }
+    }
+
+    private static JSONObject session(SleepCandidate sleep, long windowStart, long windowEnd,
                                       boolean detail, List<long[]> heart, List<long[]> oxygen, TimeZone zone) throws Exception {
-        JSONArray items = null;
-        for (String key : SLEEP_KEYS) { if (raw.optJSONArray(key) != null) { items = raw.getJSONArray(key); break; } }
+        JSONObject raw = sleep.raw;
+        long bed = sleep.bed, wake = sleep.wake;
+        JSONArray items = sleep.items;
         JSONArray segments = new JSONArray();
         long deep = 0, light = 0, rem = 0, awake = 0;
         boolean stages = false;
         if (items != null) {
-            if (items.length() > MAX_SEGMENTS) throw new IllegalArgumentException("睡眠阶段过多");
             for (int i = 0; i < items.length(); i++) {
                 JSONObject item = items.optJSONObject(i); if (item == null) continue;
                 long s = number(item, "start_time"), e = number(item, "end_time");
@@ -440,9 +636,9 @@ final class HealthQuery {
                 s = Math.max(s, windowStart);
                 e = Math.min(e, windowEnd);
                 if (e <= s) continue;
-                String stage = stage(item.opt("state"));
+                String stage = stage(number(item, "state"));
                 long minutes = Math.round((e - s) / 60.0);
-                stages = true;
+                stages |= !"unknown".equals(stage);
                 if ("deep".equals(stage)) deep += minutes; else if ("light".equals(stage)) light += minutes;
                 else if ("rem".equals(stage)) rem += minutes; else if ("awake".equals(stage)) awake += minutes;
                 if (detail) {
@@ -561,8 +757,7 @@ final class HealthQuery {
         return ((Number)value).longValue();
     }
 
-    private static String stage(Object state) {
-        long s = state instanceof Number ? ((Number)state).longValue() : -1;
+    private static String stage(long s) {
         if (s == 2) return "deep";
         if (s == 3) return "light";
         if (s == 4) return "rem";

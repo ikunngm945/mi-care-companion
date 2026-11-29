@@ -67,25 +67,28 @@ public final class McpServerTest {
             }
             String daily = sleepCall("daily_summary", "2026-10-31");
             check(daily.contains("每日总结") && daily.contains("心率") && daily.contains("血氧") && daily.contains("压力"), "daily combines all metrics");
-            check(daily.contains("测量点 12 个") && daily.contains("数据较少时段")
-                    && daily.contains("同期心率 3 个") && daily.contains("可能处于省电模式中"), "daily exposes relative sparse counts and qualified hint");
+            check(daily.contains("测量点 12 个") && daily.contains("活动次数（已记录运动）：2 次")
+                    && daily.contains("活动卡路里：95.25 千卡") && daily.contains("全天步数：3600 步")
+                    && daily.contains("活动时长（中高强度）：0 分钟"), "daily shows activities, units and measured zero");
+            check(list.contains("活动时长") && !list.contains("数据较少") && !daily.contains("数据较少")
+                    && !daily.contains("同期心率") && !daily.contains("省电模式") && !daily.contains("佩戴"), "relative sampling removed");
             JSONObject emptyDaily = dailyFixture(new JSONObject().put("date", "2026-10-31"));
-            emptyDaily.put("status", "missing");
+            emptyDaily.put("status", "missing").put("activity", new JSONObject().put("steps", JSONObject.NULL));
             for (String metric : new String[]{"heart_rate", "stress", "spo2"})
                 emptyDaily.getJSONObject(metric).getJSONObject("summary").put("count", 0);
             String emptyText = McpServer.View.render(emptyDaily);
-            check(emptyText.contains("每日总结") && emptyText.contains("测量点 0 个"), "missing day retains zero counts");
+            check(emptyText.contains("每日总结") && emptyText.contains("测量点 0 个")
+                    && emptyText.contains("全天步数：不可用") && emptyText.contains("活动次数（已记录运动）：不可用")
+                    && !emptyText.contains("0 步") && !emptyText.contains("0 次"), "missing day retains point counts but no fabricated activity zeros");
             JSONObject emptyRange = new JSONObject().put("status", "missing").put("action", "daily_summary")
                     .put("start_date", "2026-10-31").put("end_date", "2026-11-01")
                     .put("days", new JSONArray().put(emptyDaily).put(new JSONObject(emptyDaily.toString()).put("date", "2026-11-01")));
             check(McpServer.View.render(emptyRange).contains("2026-11-01 每日总结"), "empty range retains each day");
-            JSONObject dst = dailyFixture(new JSONObject().put("date", "2026-10-31"));
-            dst.getJSONObject("spo2").getJSONArray("low_sampling_periods").getJSONObject(0)
-                    .put("start", "2026-10-25T02:00:00+02:00").put("end", "2026-10-25T02:00:00+01:00");
-            check(McpServer.View.render(dst).contains("02:00+02:00～10-25 02:00+01:00"), "repeated DST hour retains offsets");
-            for (String metric : new String[]{"heart_rate", "stress", "spo2"})
-                emptyDaily.getJSONObject(metric).put("low_sampling_periods", new JSONArray()).put("sampling_note", "不足比较，不推断原因");
-            check(!McpServer.View.render(emptyDaily).contains("关机"), "insufficient data does not infer causes");
+            JSONObject mixedRange = new JSONObject(emptyRange.toString()).put("status", "ok").put("days",
+                    new JSONArray().put(emptyDaily).put(dailyFixture(new JSONObject().put("date", "2026-11-01"))));
+            String rangeText = McpServer.View.render(mixedRange);
+            check(rangeText.contains("2026-10-31 每日总结") && rangeText.contains("活动卡路里：不可用")
+                    && rangeText.contains("2026-11-01 每日总结") && rangeText.contains("活动卡路里：95.25 千卡"), "range renders daily activities independently");
             String call = request("abcdefghijklmnop", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"health\",\"arguments\":{\"action\":\"heart_rate_detail\",\"date\":\"2026-10-31\"}}}");
             check(call.contains("08:00-08:15"), "detail text");
             check(call.contains("82-98"), "range text");
@@ -153,15 +156,12 @@ public final class McpServerTest {
     private static JSONObject dailyFixture(JSONObject request) throws Exception {
         JSONObject out = new JSONObject().put("status", "ok").put("action", "daily_summary")
                 .put("date", request.getString("date")).put("timezone", "Asia/Shanghai")
+                .put("activity", new JSONObject().put("activity_count", 2).put("activity_kcal", 95.25)
+                        .put("steps", 3600.0).put("moderate_vigorous_minutes", 0))
                 .put("sleep", sleepFixture(new JSONObject(request.toString()).put("action", "sleep_summary")));
         for (String metric : new String[]{"heart_rate", "stress", "spo2"}) {
             out.put(metric, new JSONObject().put("status", "ok").put("unit", "spo2".equals(metric) ? "%" : "")
-                    .put("summary", new JSONObject().put("min", 60).put("max", 90).put("average", 75).put("count", 12))
-                    .put("sampling_note", "与当天其他完整小时相比")
-                    .put("low_sampling_periods", new JSONArray().put(new JSONObject()
-                            .put("start", "2026-10-31T08:00:00+08:00").put("end", "2026-10-31T09:00:00+08:00")
-                            .put("count", 1).put("heart_rate_count", 3)
-                            .put("hint", "可能处于省电模式中，或手部动作较大"))));
+                    .put("summary", new JSONObject().put("min", 60).put("max", 90).put("average", 75).put("count", 12)));
         }
         return out;
     }

@@ -286,92 +286,81 @@ public final class MonitorService extends Service {
  private void bandAuto(){
   if(!bandBusy.compareAndSet(false,true))return;
   try{
-   BandConfig config=null;
-   boolean refresh=p.getBoolean("band_retry_key",false);
-   if(refresh){try{config=BandConfig.provision(this);}catch(Exception ignored){ }}
-   if(config==null)config=BandConfig.load(this);
-   if(config==null){try{config=BandConfig.provision(this);}catch(Exception ignored){ }}
-   if(config==null)config=provisionBandKey();
-   if(refresh&&config!=null){BandConfig fresh=provisionBandKey();if(fresh!=null)config=fresh;}
-   if(config==null)throw new IllegalStateException("缺少手环密钥");
-   if(link!=null&&link.status("health").connected){
-    BandConfig paired=provisionBandKey();
-    if(paired!=null&&paired.mac.equals(config.mac))config=paired;
-   }
-   org.json.JSONObject sync=BandSync.sync(this,config);
-   BandStore.put(this,sync);
-   requestHealthReconcile(this);
-   p.edit().remove("band_auto_error").putBoolean("band_token_expired",false).putBoolean("band_retry_key",false)
-     .putBoolean("band_health_fallback",false).putLong("band_auto_at",System.currentTimeMillis()).putString("band_auto_source","band").apply();
-  }catch(Exception error){
-   String message=error.getMessage()==null?"手环请求失败":error.getMessage();
-   boolean token=bluetoothOn(this)&&BandConfig.load(this)!=null;
-   p.edit().putString("band_auto_error",message).putBoolean("band_token_expired",token)
-     .putBoolean("band_retry_key",true).putLong("band_auto_at",System.currentTimeMillis()).apply();
-   // Direct SPP failed (often because Mi Fitness owns the channel). Do not force-stop or open
-   // Mi Fitness; if its module is already connected, ask it to perform its own sync instead.
-   healthFallback(this);
+   syncBand(this,true);
+  }catch(InterruptedException interrupted){
+   Thread.currentThread().interrupt();
+  }catch(Exception failure){
+   android.util.Log.w("BandSync", "Failed to record sync outcome", failure);
   }finally{
    bandBusy.set(false);
   }
  }
 
- private static boolean bluetoothOn(Context context){
-  try{
-   android.bluetooth.BluetoothAdapter adapter=android.bluetooth.BluetoothAdapter.getDefaultAdapter();
-   return adapter!=null&&adapter.isEnabled();
-  }catch(Throwable ignored){return false;}
- }
- private static boolean healthFallback(Context context){
-  LinkServer server=link;
-  if(server==null)return false;
-  long deadline=System.currentTimeMillis()+5000;
-  while(!server.status("health").connected&&System.currentTimeMillis()<deadline){
-   try{Thread.sleep(200);}catch(InterruptedException ignored){Thread.currentThread().interrupt();break;}
-  }
-  if(!server.status("health").connected)return false;
-  try{
-   server.query("health",new org.json.JSONObject().put("action","sync_database"),10_000);
-   context.getSharedPreferences("monitor",0).edit().putString("band_auto_source","health")
-     .putBoolean("band_health_fallback",true).apply();
-   return true;
-  }catch(Exception ignored){return false;}
+ private static void recordBandSuccess(Context context, org.json.JSONObject sync){
+  long now=System.currentTimeMillis();
+  context.getSharedPreferences("monitor",0).edit().remove("band_auto_error").remove("band_token_expired")
+     .putBoolean("band_retry_key",false).remove(BandSyncFallback.COPY_REQUESTED_PREF).putLong("band_auto_at",now)
+     .putLong("band_direct_at",sync.optLong("synced_at",now)).putString("band_auto_source","band").apply();
  }
 
- /** UI manual entry point: try direct SPP first, fall back to the health module when its channel is busy. */
- static org.json.JSONObject syncBand(Context context)throws Exception{
+ private static org.json.JSONObject recordBandFailure(Context context,Exception error)throws Exception{
+  if(error instanceof InterruptedException)throw error;
+  SharedPreferences prefs=context.getSharedPreferences("monitor",0);
+  prefs.edit().putString("band_auto_error",BandSyncFallback.reason(error))
+     .remove("band_token_expired").remove("band_auto_source").putBoolean("band_retry_key",true)
+     .remove(BandSyncFallback.COPY_REQUESTED_PREF).putLong("band_auto_at",System.currentTimeMillis()).apply();
+  org.json.JSONObject outcome=BandSyncFallback.afterFailure(error,MonitorService::requestExistingHealthCopy);
+  if(outcome.getBoolean("copy_requested"))prefs.edit().putBoolean(BandSyncFallback.COPY_REQUESTED_PREF,true).apply();
+  return outcome;
+ }
+
+ private static org.json.JSONObject requestExistingHealthCopy()throws Exception{
+  LinkServer server=link;
+  if(server==null)return null;
+  long deadline=SystemClock.elapsedRealtime()+5000;
+  while(!server.status("health").connected&&SystemClock.elapsedRealtime()<deadline)Thread.sleep(200);
+  if(!server.status("health").connected)return null;
+  return server.query("health",new org.json.JSONObject().put("action","sync_database"),10_000);
+ }
+
+ /** Manual SPP sync; on failure, an existing phone-data export is only a fallback request. */
+ static org.json.JSONObject syncBand(Context context)throws Exception{return syncBand(context,false);}
+
+ private static synchronized org.json.JSONObject syncBand(Context context,boolean automatic)throws Exception{
   try{
-   BandConfig config=BandConfig.load(context);
-   if(config==null){try{config=BandConfig.provision(context);}catch(Exception ignored){ }}
+   boolean refresh=automatic&&context.getSharedPreferences("monitor",0).getBoolean("band_retry_key",false);
+   BandConfig config=null;
+   if(refresh)config=tryProvisionBand(context);
+   if(config==null)config=BandConfig.load(context);
+   if(config==null&&!refresh)config=tryProvisionBand(context);
    MonitorService current=instance;
-   if(config==null&&current!=null)config=current.provisionBandKey();
-   if(config==null)throw new IllegalStateException("缺少手环密钥；请先连接一次健康模块，或打开运动健康后重试");
-   if(current!=null&&link!=null&&link.status("health").connected){
+   if(current!=null){
     BandConfig paired=current.provisionBandKey();
-    if(paired!=null&&paired.mac.equals(config.mac))config=paired;
+    if(paired!=null&&(config==null||refresh||paired.mac.equals(config.mac)))config=paired;
    }
+   if(config==null)throw new IllegalStateException("缺少手环密钥；请先连接一次健康模块，或打开运动健康后重试");
    org.json.JSONObject sync=BandSync.sync(context,config);
    BandStore.put(context,sync);
    requestHealthReconcile(context);
-   context.getSharedPreferences("monitor",0).edit().remove("band_auto_error")
-     .putBoolean("band_token_expired",false).putBoolean("band_retry_key",false)
-     .putString("band_auto_source","band").putBoolean("band_health_fallback",false).apply();
+   recordBandSuccess(context, sync);
    return sync;
   }catch(Exception error){
-   boolean token=bluetoothOn(context)&&BandConfig.load(context)!=null;
-   context.getSharedPreferences("monitor",0).edit().putString("band_auto_error",error.getMessage()==null?"手环请求失败":error.getMessage())
-     .putBoolean("band_token_expired",token).putBoolean("band_retry_key",true)
-     .putLong("band_auto_at",System.currentTimeMillis()).apply();
-   if(healthFallback(context))return new org.json.JSONObject().put("status","ok").put("fallback",true).put("text","手环通道被占用，已切换运动健康同步");
-   throw error;
+   return recordBandFailure(context,error);
   }
  }
- private BandConfig provisionBandKey(){
+ private static BandConfig tryProvisionBand(Context context)throws InterruptedException{
+  try{return BandConfig.provision(context);}
+  catch(InterruptedException interrupted){throw interrupted;}
+  catch(Exception ignored){return null;}
+ }
+ private BandConfig provisionBandKey()throws InterruptedException{
   try{
    if(link==null||!link.status("health").connected)return null;
    org.json.JSONObject answer=link.query("health",new org.json.JSONObject().put("action","band_key"),8_000);
    BandConfig config=BandConfig.fromJson(answer);
    return BandConfig.save(this,config);
+  }catch(InterruptedException interrupted){
+   throw interrupted;
   }catch(Exception error){
    android.util.Log.w("BandConfig","band key query failed: "+error.getClass().getSimpleName()+" "+error.getMessage());
    return null;

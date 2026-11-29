@@ -15,7 +15,7 @@ import org.json.JSONObject;
  * One-shot direct Band 10 sync over Classic SPP.
  *
  * <p>Called by the 10-minute auto sync and by the in-app manual button. It never opens or
- * force-stops Mi Fitness; if the SPP channel is busy the caller falls back to the health module.
+ * force-stops Mi Fitness; a failed direct sync may prompt the caller to request an existing database export.
  */
 final class BandSync {
     private BandSync() { }
@@ -24,9 +24,10 @@ final class BandSync {
         try {
             return syncOnce(context, config);
         } catch (Exception first) {
+            if (first instanceof InterruptedException) throw first;
             // The SPP channel can still be held for a moment after the previous attempt.
-            try { Thread.sleep(1000); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
-            try { return syncOnce(context, config); } catch (Exception second) { throw second; }
+            Thread.sleep(1000);
+            return syncOnce(context, config);
         }
     }
 

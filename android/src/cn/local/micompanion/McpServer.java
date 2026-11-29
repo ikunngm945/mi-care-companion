@@ -221,7 +221,7 @@ public final class McpServer {
     private static JSONArray tools() throws Exception {
         return new JSONArray().put(new JSONObject()
                 .put("name", "health")
-                .put("description", "daily_summary 统一每日总结：睡眠、心率、压力、血氧及有效测量点数、相比当天其他完整小时数据较少的时段与非确定原因提示；用 date 查一天或 start_date/end_date 逐天查最多31天。保留各项详细和运动查询")
+                .put("description", "daily_summary 统一每日总结：活动次数（已记录运动）、活动卡路里、全天步数、活动时长（中高强度），以及睡眠、心率、压力、血氧及有效测量点数；用 date 查一天或 start_date/end_date 逐天查最多31天。保留各项详细和运动查询")
                 .put("inputSchema", new JSONObject()
                         .put("type", "object")
                         .put("properties", new JSONObject()
@@ -229,7 +229,7 @@ public final class McpServer {
                                         .put("description", "查询类型")
                                         .put("enum", actionNames()))
                                 .put("date", new JSONObject().put("type", "string")
-                                        .put("description", "某一天 YYYY-MM-DD；睡眠和三项指标使用，省略为今天"))
+                                        .put("description", "某一天 YYYY-MM-DD；每日总结及睡眠、三项指标明细使用，省略为今天"))
                                 .put("start_date", new JSONObject().put("type", "string")
                                         .put("description", "概括开始日期 YYYY-MM-DD；和 end_date 一起按天返回"))
                                 .put("end_date", new JSONObject().put("type", "string")
@@ -266,7 +266,7 @@ public final class McpServer {
     }
 
     private enum Action {
-        DAILY_SUMMARY("daily_summary", "daily_summary", "每日总结：按日期返回睡眠、心率、压力、血氧及测量点数，比较当天完整小时的数据较少时段"),
+        DAILY_SUMMARY("daily_summary", "daily_summary", "每日总结：按日期返回活动次数（已记录运动）、活动卡路里、全天步数、活动时长（中高强度）、睡眠及三项生命体征基本统计"),
         SLEEP_DETAIL("sleep_detail", "sleep_detail", "睡眠详细：每个阶段转折单独一段，含起止时间、阶段、心率/血氧及其时间范围；可用 start_time/end_time 限定当天时段"),
         HEART_DETAIL("heart_rate_detail", "heart_rate_detail", "某一天心率明细：每 15 分钟的最小-最大范围"),
         STRESS_DETAIL("stress_detail", "stress_detail", "压力明细：每 15 分钟的最小-最大范围；可用 start_time/end_time 限定当天时段"),
@@ -331,6 +331,11 @@ public final class McpServer {
         private static String daily(JSONObject data) throws Exception {
             StringBuilder out = new StringBuilder(data.optString("date")).append(" 每日总结（")
                     .append(data.optString("timezone")).append("）\n");
+            JSONObject activity = data.optJSONObject("activity");
+            out.append("活动次数（已记录运动）：").append(activityValue(activity, "activity_count", " 次")).append('\n')
+                    .append("活动卡路里：").append(activityValue(activity, "activity_kcal", " 千卡")).append('\n')
+                    .append("全天步数：").append(activityValue(activity, "steps", " 步")).append('\n')
+                    .append("活动时长（中高强度）：").append(activityValue(activity, "moderate_vigorous_minutes", " 分钟")).append('\n');
             JSONObject sleepData = data.optJSONObject("sleep");
             out.append(sleepData == null ? "睡眠：不可用" : render(sleepData)).append('\n');
             String[] keys = {"heart_rate", "spo2", "stress"};
@@ -346,25 +351,14 @@ public final class McpServer {
                             .append("；平均 ").append(value(summary, "average")).append(' ').append(metric.optString("unit")).append("；");
                 } else out.append("没有可用测量数据；");
                 out.append("测量点 ").append(count).append(" 个\n");
-                out.append(metric.optString("sampling_note")).append('\n');
-                JSONArray periods = metric.optJSONArray("low_sampling_periods");
-                if (periods != null && periods.length() > 0) out.append("数据较少时段：\n");
-                for (int j = 0; periods != null && j < periods.length(); j++) {
-                    JSONObject period = periods.getJSONObject(j);
-                    out.append(periodStamp(period.optString("start"))).append("～").append(periodStamp(period.optString("end")))
-                            .append("：测量点 ").append(period.optInt("count")).append(" 个；同期心率 ")
-                            .append(period.optInt("heart_rate_count")).append(" 个");
-                    String hint = period.optString("hint");
-                    if (!hint.isEmpty()) out.append("；").append(hint);
-                    out.append('\n');
-                }
             }
             return out.toString();
         }
 
-        private static String periodStamp(String iso) {
-            try { return OffsetDateTime.parse(iso).format(DateTimeFormatter.ofPattern("MM-dd HH:mmxxx")); }
-            catch (Exception e) { return iso; }
+        private static String activityValue(JSONObject activity, String key, String unit) {
+            Object value = activity == null ? null : activity.opt(key);
+            if (!(value instanceof Number) || !Double.isFinite(((Number) value).doubleValue())) return "不可用";
+            return new java.math.BigDecimal(value.toString()).stripTrailingZeros().toPlainString() + unit;
         }
 
         private static String screen(JSONObject data) throws Exception {
@@ -415,8 +409,11 @@ public final class McpServer {
             StringBuilder out = new StringBuilder("运动记录 ").append(data.optString("start_date"))
                     .append("～").append(data.optString("end_date")).append("（").append(data.optString("timezone")).append("）\n");
             JSONArray records = data.optJSONArray("records");
-            if (records == null || records.length() == 0) return out.append("没有运动记录").toString();
-            out.append("共 ").append(records.length()).append(" 条\n");
+            boolean partial = data.optBoolean("partial");
+            if (partial) out.append("结果可能不完整：").append(data.optString("reason", "部分记录不可读")).append('\n');
+            if (records == null || records.length() == 0)
+                return out.append(partial ? "没有读到可确认的运动记录" : "没有运动记录").toString();
+            out.append(partial ? "已读到 " : "共 ").append(records.length()).append(" 条\n");
             for (int i = 0; i < records.length(); i++) {
                 out.append('[').append(i + 1).append("] ");
                 record(out, records.getJSONObject(i));

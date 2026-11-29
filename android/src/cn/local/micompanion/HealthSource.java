@@ -11,22 +11,41 @@ import org.json.*;
 public final class HealthSource {
  private HealthSource(){}
  // Source JSON remains local. Summary queries: four rows; cycle queries: explicit LIMIT plus sentinel.
- private static final int MAX_INPUT=1024*1024;
- interface Reader {JSONArray query(String sql,String[] args)throws Exception;}
+ static final int MAX_INPUT=1024*1024;
+ interface RowVisitor {boolean next(JSONObject row)throws Exception;}
+ interface Reader {
+  JSONArray query(String sql,String[] args)throws Exception;
+  default void scan(String sql,String[] args,RowVisitor visit)throws Exception{
+   JSONArray rows=query(sql,args);for(int i=0;i<rows.length();i++)if(!visit.next(rows.getJSONObject(i)))break;
+  }
+ }
  private static String iso(long ms){return new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX",Locale.US).format(new Date(ms));}
  public static SQLiteDatabase open(File f){return SQLiteDatabase.openDatabase(f.getAbsolutePath(),null,SQLiteDatabase.OPEN_READONLY|SQLiteDatabase.NO_LOCALIZED_COLLATORS);}
- static Reader reader(SQLiteDatabase db){return (sql,args)->{
-  JSONArray rows=new JSONArray();try(Cursor c=db.rawQuery(sql,args)){while(c.moveToNext()){
-    if(rows.length()>=12001)throw new IllegalArgumentException("query row limit");
-   JSONObject row=new JSONObject();String value=c.getString(0);
-   // Do not parse arbitrarily large embedded histories. A newer schema is explicitly unavailable.
-   if(value==null||value.length()>MAX_INPUT)throw new IllegalArgumentException("record size");
-   row.put("value",value).put("time",c.getLong(1));if(c.getColumnCount()>2)row.put("updateTime",c.getLong(2));
+ static Reader reader(SQLiteDatabase db){return new Reader(){
+  @Override public JSONArray query(String sql,String[] args)throws Exception{
+   JSONArray rows=new JSONArray();readRows(sql,args,false,row->{rows.put(row);return true;});return rows;
+  }
+  @Override public void scan(String sql,String[] args,RowVisitor visit)throws Exception{
+   // Full sport reports can yield partial results. Keep the buffered callers strict.
+   readRows(sql,args,true,visit);
+  }
+  private void readRows(String sql,String[] args,boolean allowUnreadable,RowVisitor visit)throws Exception{
+   try(Cursor c=db.rawQuery(sql,args)){int count=0;while(c.moveToNext()){
+    if(++count>12001)throw new IllegalArgumentException("query row limit");
+    JSONObject row=new JSONObject();String value=c.getString(0);
+    // Do not parse arbitrarily large embedded histories. A newer schema is explicitly unavailable.
+    if(value==null||value.length()>MAX_INPUT){
+     if(!allowUnreadable)throw new IllegalArgumentException("record size");
+     value="";
+    }
+    row.put("value",value).put("time",c.getLong(1));if(c.getColumnCount()>2)row.put("updateTime",c.getLong(2));
     if(c.getColumnCount()>3)row.put("endTime",c.getLong(3));
     if(c.getColumnCount()>4)row.put("sid",c.getString(4));
     if(c.getColumnCount()>5)row.put("key",c.getString(5));
-     if(c.getColumnCount()>6 && !c.isNull(6))row.put("writeback_original",c.getString(6));rows.put(row);
-  }}return rows;
+    if(c.getColumnCount()>6 && !c.isNull(6))row.put("writeback_original",c.getString(6));
+    if(!visit.next(row))break;
+   }}
+  }
  };}
  public static File account(Context c){
   File root=c.getDatabasePath("x").getParentFile();if(root==null)return null;String active=LocalCollector.activeHealthPath;

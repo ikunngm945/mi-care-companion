@@ -270,6 +270,13 @@ public final class HealthHook implements IXposedHookLoadPackage {
             } finally {
                 copy.endTransaction();
             }
+            try {
+                // The two sources come from the same account directory. The resulting projection
+                // travels inside the same atomic file as the existing detail data and scope tag.
+                HealthQueryService.copyDailyActivity(new File(source.getParentFile(), "fitness_summary"), copy);
+            } catch (Exception ex) {
+                XposedBridge.log("MiCompanionHealth: daily activity projection unavailable (" + ex.getClass().getSimpleName() + ")");
+            }
         }
     }
 
